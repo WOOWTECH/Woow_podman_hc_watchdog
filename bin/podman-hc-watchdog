@@ -1,0 +1,419 @@
+#!/usr/bin/python3 -I
+"""podman-hc-watchdog: keep rootless podman's healthcheck timers working.
+
+Podman 4.9 creates and removes each container's healthcheck timer (<64-hex id>.timer and .service) through
+the user manager's private socket, $XDG_RUNTIME_DIR/systemd/private. When something replaces that socket file
+while the manager keeps listening on the old, unlinked one, podman gets ECONNREFUSED: new containers get no
+timer, removed ones leave timers behind that fail every interval, and HealthOnFailure=kill cannot restart a
+stuck container. `systemctl --user daemon-reexec` makes the manager bind the socket again; running services
+are not touched.
+
+A known cause: `systemd-analyze --user verify` (systemd 255) starts a test manager that binds
+$XDG_RUNTIME_DIR/systemd/private too, replacing the live socket and leaving a dead one behind. Run it only with
+XDG_RUNTIME_DIR pointing at an empty temporary directory, as quadlet-lib's ql_dryrun does.
+
+Each run (podman-hc-watchdog.timer every 2 minutes, podman-hc-watchdog.path when the socket file changes):
+1. Probe the socket, 3 tries 2 s apart. When it refuses, save who is running now under
+   ~/.local/state/podman-hc-watchdog/incidents/<time>/ (to find the culprit), then daemon-reexec (30 s apart
+   at least, 6 an hour at most, so a socket that something keeps replacing cannot make it loop), and probe again.
+2. With a working socket, reconcile the timers podman should have:
+   - orphan: a healthcheck timer whose container is in no podman store and has no conmon: stop it and
+     reset-failed its service. The stores are the default one plus the extra graph roots listed in
+     ~/.config/podman-hc-watchdog/stores (one path per line, # comments, ~ allowed), for containers that
+     another podman --root runs;
+   - missing: a running container of the default store with a healthcheck, up for 2 minutes, without an
+     active timer: create it with podman's own systemd-run arguments, then restart <id>.service as podman's
+     startTimer does. HealthOnFailure=kill containers get one `podman healthcheck run` first (logged).
+
+Usage: podman-hc-watchdog [--dry-run] [--socket PATH] [--no-reexec] [--min-age SECONDS]
+Log: journalctl --user -u podman-hc-watchdog.service; actions also go to ~/.local/state/podman-hc-watchdog/actions.log.
+Installed and removed by scripts/install.sh and scripts/uninstall.sh of WOOWTECH/Woow_podman_hc_watchdog.
+"""
+import argparse
+import collections
+import errno
+import fcntl
+import glob
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STATE = HOME / '.local/state/podman-hc-watchdog'
+STORES_FILE = HOME / '.config/podman-hc-watchdog/stores'
+DEFAULT_STORE = HOME / '.local/share/containers/storage'
+RUNTIME = Path(os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid())
+# The PODMAN_HC_WATCHDOG_* variables exist for the tests (fake commands, an empty /proc); the units set none.
+PODMAN = os.environ.get('PODMAN_HC_WATCHDOG_PODMAN', '/usr/bin/podman')
+SYSTEMCTL = os.environ.get('PODMAN_HC_WATCHDOG_SYSTEMCTL', '/usr/bin/systemctl')
+SYSTEMD_RUN = os.environ.get('PODMAN_HC_WATCHDOG_SYSTEMD_RUN', '/usr/bin/systemd-run')
+PROC = Path(os.environ.get('PODMAN_HC_WATCHDOG_PROC', '/proc'))
+REEXEC_GAP = 30
+REEXEC_PER_HOUR = 6
+KEEP_INCIDENTS = 30
+HC_UNIT = re.compile(r'([0-9a-f]{64})(-startup)?\.(timer|service)')
+CID = re.compile(r'[0-9a-f]{64}')
+# Only these fields are read from podman inspect: never Config.Env, which holds env-type secrets.
+INSPECT = ('{{.Id}}\t{{.State.Running}}\t{{.State.StartedAt.Unix}}\t'
+           '{{if .Config.Healthcheck}}{{index .Config.Healthcheck.Test 0}}\t{{.Config.Healthcheck.Interval}}'
+           '{{else}}NONE\t0s{{end}}\t{{.Config.HealthcheckOnFailureAction}}\t{{.Name}}')
+
+actions = []
+
+
+def log(msg, action=False):
+    print(msg, flush=True)
+    if action:
+        actions.append(time.strftime('%Y-%m-%d %H:%M:%S ') + msg)
+
+
+def run(argv, timeout=60):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError as error:
+        return subprocess.CompletedProcess(argv, 127, '', str(error))
+
+
+def stores():
+    """The default store plus the extra graph roots in STORES_FILE (one per line, # comments, ~ allowed)."""
+    out = [DEFAULT_STORE]
+    try:
+        lines = STORES_FILE.read_text().splitlines()
+    except FileNotFoundError:
+        return out
+    for line in lines:
+        line = line.split('#', 1)[0].strip()
+        if line:
+            out.append(Path(os.path.expanduser(line)))
+    return out
+
+
+def short(p):
+    if p is None:
+        return 'timeout'
+    return 'rc=%d %s' % (p.returncode, ' '.join((p.stderr or p.stdout or '').split())[:300])
+
+
+def probe(path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3)
+    try:
+        s.connect(str(path))
+        return None
+    except OSError as error:
+        return errno.errorcode.get(error.errno, type(error).__name__) if error.errno else type(error).__name__
+    finally:
+        s.close()
+
+
+def probe_tries(path, tries, gap):
+    errors = []
+    for i in range(tries):
+        error = probe(path)
+        if error is None:
+            return []
+        errors.append(error)
+        if i + 1 < tries:
+            time.sleep(gap)
+    return errors
+
+
+# ---- 1. the socket ---------------------------------------------------------------------------------------
+def trigger():
+    if os.environ.get('TRIGGER_PATH'):
+        return 'a change of ' + os.environ['TRIGGER_PATH']
+    return os.environ.get('TRIGGER_UNIT') or 'hand'
+
+
+def snapshot():
+    """Processes and AF_UNIX listeners at the start of the run: a culprit like systemd-analyze lives for a
+    second, and a run started by the path unit begins a few milliseconds after the socket file changed."""
+    p = run(['ps', '-eo', 'etimes=,pid=,ppid=,user=,args=', '--sort=start_time'], 15)
+    q = run(['ss', '-xlpn'], 15)
+    return dict(time=time.strftime('%Y-%m-%d %H:%M:%S'), ps=p.stdout if p is not None else 'timeout\n',
+                ss=''.join(line for line in (q.stdout if q is not None else '').splitlines(True) if str(RUNTIME) in line))
+
+
+def capture(path, errors, early, suffix=''):
+    """Save what is running now, to find whoever replaced the socket. Private files; nothing is printed."""
+    d = STATE / 'incidents' / (time.strftime('%Y%m%d-%H%M%S') + suffix)
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d.parent, 0o700)
+    os.chmod(d, 0o700)
+
+    def save(name, argv, keep=None):
+        p = run(argv, 30)
+        text = 'timeout\n' if p is None else (p.stdout or '') + (p.stderr or '')
+        if keep:
+            text = ''.join(line for line in text.splitlines(True) if keep(line))
+        (d / name).write_text(text)
+
+    lines = ['time: %s' % time.strftime('%Y-%m-%d %H:%M:%S %z'), 'socket: %s' % path, 'probe errors: %s' % errors,
+             'started by: %s' % trigger(), 'early snapshot: %s' % early['time']]
+    try:
+        st = os.lstat(path)
+        lines.append('socket file: inode %d mode %o uid %d mtime %s ctime %s' % (
+            st.st_ino, st.st_mode, st.st_uid, time.ctime(st.st_mtime), time.ctime(st.st_ctime)))
+    except FileNotFoundError:
+        lines.append('socket file: missing')
+    (d / 'summary.txt').write_text('\n'.join(lines) + '\n')
+    (d / 'ps-at-start.txt').write_text(early['ps'])
+    (d / 'listeners-at-start.txt').write_text(early['ss'])
+    save('runtime-dir.txt', ['ls', '-la', '--time-style=full-iso', str(path.parent), str(RUNTIME)])
+    save('listeners.txt', ['ss', '-xlpn'], keep=lambda line: str(RUNTIME) in line or line.startswith('Netid'))
+    save('ps.txt', ['ps', '-eo', 'pid,ppid,user,lstart,etimes,comm', '--sort=start_time'])
+    # Arguments only of what started in the last 15 minutes.
+    save('ps-recent-args.txt', ['ps', '-eo', 'etimes=,pid=,ppid=,user=,args=', '--sort=start_time'],
+         keep=lambda line: (line.split() or ['-'])[0].isdigit() and int(line.split()[0]) < 900)
+    # podman writes about 130 health_status events a minute; they would push everything else out.
+    quiet = lambda line: 'health_status' not in line
+    save('journal-user.txt', ['journalctl', '--user', '--since', '-15min', '-o', 'short-iso', '--no-pager', '-n', '4000'], keep=quiet)
+    save('journal-system.txt', ['journalctl', '--since', '-15min', '-o', 'short-iso', '--no-pager', '-n', '4000'], keep=quiet)
+    save('sessions.txt', ['loginctl', 'list-sessions', '--no-legend'])
+    for f in d.iterdir():
+        os.chmod(f, 0o600)
+    old = sorted(p for p in (STATE / 'incidents').iterdir() if p.is_dir())[:-KEEP_INCIDENTS]
+    for p in old:
+        for f in p.iterdir():
+            f.unlink()
+        p.rmdir()
+    return d
+
+
+def heal_socket(path, args):
+    early = snapshot()
+    errors = probe_tries(path, 3, 2)
+    if not errors:
+        return True
+    where = capture(path, errors, early, '-dry-run' if args.dry_run else '')
+    log('socket %s refused (%s; run started by %s); state saved in %s' % (
+        path, ','.join(errors), trigger(), where), action=True)
+    if args.no_reexec or args.dry_run:
+        log('%s: would run systemctl --user daemon-reexec' % ('dry-run' if args.dry_run else 'no-reexec'))
+        return False
+    stamp = STATE / 'reexec-times'
+    now = time.time()
+    try:
+        done = [float(x) for x in stamp.read_text().split() if now - float(x) < 3600]
+    except (OSError, ValueError):
+        done = []
+    if done and now - max(done) < REEXEC_GAP or len(done) >= REEXEC_PER_HOUR:
+        log('not re-executing now: %d daemon-reexec in the last hour, the last %d s ago' % (
+            len(done), now - max(done)), action=True)
+        return False
+    stamp.write_text(''.join('%f\n' % x for x in done + [now]))
+    p = run([SYSTEMCTL, '--user', 'daemon-reexec'], 120)
+    log('systemctl --user daemon-reexec: %s' % ('ok' if p is not None and p.returncode == 0 else short(p)), action=True)
+    for _ in range(20):
+        time.sleep(1)
+        if probe(path) is None:
+            log('socket answers again', action=True)
+            return True
+    log('socket still refused after daemon-reexec', action=True)
+    return False
+
+
+# ---- 2. the timers ---------------------------------------------------------------------------------------
+def hc_units():
+    p = run([SYSTEMCTL, '--user', 'list-units', '--all', '--plain', '--no-legend', '--type=timer,service'], 60)
+    if p is None or p.returncode != 0:
+        raise RuntimeError('systemctl list-units: ' + short(p))
+    units = {}
+    for line in p.stdout.splitlines():
+        f = line.split(None, 4)
+        if len(f) >= 4 and HC_UNIT.fullmatch(f[0]):
+            units[f[0]] = (f[1], f[2], f[3])  # load, active, sub
+    return units
+
+
+def known_ids():
+    """Every container id of every store we can find: a timer of one of them is no orphan."""
+    p = run([PODMAN, 'ps', '-a', '--no-trunc', '--format', '{{.ID}}'], 120)
+    if p is None or p.returncode != 0:
+        raise RuntimeError('podman ps -a: ' + short(p))
+    ids = set(CID.findall(p.stdout))
+    if not ids:
+        raise RuntimeError('podman ps -a listed no container; not deciding what is an orphan')
+    roots = set(stores())
+    for cmdline in glob.glob(str(PROC / '[0-9]*/cmdline')):
+        try:
+            argv = [a.decode(errors='replace') for a in Path(cmdline).read_bytes().split(b'\0')]
+        except OSError:
+            continue
+        if not argv or not argv[0].endswith('conmon'):
+            continue
+        for i, a in enumerate(argv[:-1]):
+            if a in ('-c', '--cid') and CID.fullmatch(argv[i + 1]):
+                ids.add(argv[i + 1])
+            if a == '--root':  # a value of --exit-command-arg: "--root" "--exit-command-arg" "<path>"
+                rest = [x for x in argv[i + 1:i + 3] if x != '--exit-command-arg']
+                if rest:
+                    roots.add(Path(rest[0]))
+    for root in roots:  # podman's --rm containers are in volatile-containers.json
+        for name in ('containers.json', 'volatile-containers.json'):
+            try:
+                ids.update(c.get('id', '') for c in json.loads((root / 'overlay-containers' / name).read_text()))
+            except (OSError, ValueError):
+                pass
+    return ids
+
+
+def running_with_healthcheck():
+    p = run([PODMAN, 'ps', '-q', '--no-trunc'], 120)
+    if p is None or p.returncode != 0:
+        raise RuntimeError('podman ps: ' + short(p))
+    ids = CID.findall(p.stdout)
+    if not ids:
+        return []
+    p = run([PODMAN, 'inspect', '--type', 'container', '--format', INSPECT] + ids, 180)
+    if p is None:
+        raise RuntimeError('podman inspect: timeout')
+    out = []
+    for line in p.stdout.splitlines():  # a container removed meanwhile only costs its line
+        f = line.split('\t')
+        if len(f) != 7 or f[1] != 'true' or f[3] in ('NONE', '') or f[4] in ('0s', ''):
+            continue
+        out.append(dict(id=f[0], started=int(f[2]), interval=f[4], on_failure=f[5], name=f[6]))
+    return out
+
+
+def podman_path(units):
+    """podman passes its own PATH to the timer: take it from timers podman made, else the manager's."""
+    seen = collections.Counter()
+    for name, (load, active, _) in units.items():
+        if name.endswith('.service') and '-startup' not in name and load == 'loaded':
+            p = run([SYSTEMCTL, '--user', 'show', '-p', 'Environment', '--value', name], 10)
+            for kv in (p.stdout.split() if p is not None else []):
+                if kv.startswith('PATH='):
+                    seen[kv[5:]] += 1
+            if sum(seen.values()) >= 5:
+                break
+    if seen:
+        return seen.most_common(1)[0][0]
+    p = run([SYSTEMCTL, '--user', 'show-environment'], 10)
+    for line in (p.stdout.splitlines() if p is not None else []):
+        if line.startswith('PATH='):
+            return line[5:]
+    return '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+
+
+def reconcile(args):
+    units = hc_units()
+    known = known_ids()
+    now = time.time()
+    by_id = collections.defaultdict(dict)
+    for name, state in units.items():
+        m = HC_UNIT.fullmatch(name)
+        by_id[m.group(1)][name] = state
+    # Orphans: not in any store and no conmon. Many at once means the lookup is wrong, not the timers.
+    orphans = sorted(cid for cid in by_id if cid not in known)
+    if len(orphans) > max(10, len(by_id) // 2):
+        log('%d of %d healthcheck unit ids look orphaned; that is not plausible, so none is touched' % (
+            len(orphans), len(by_id)), action=True)
+        orphans = []
+    for cid in orphans:
+        names = sorted(by_id[cid])
+        if args.dry_run:
+            log('dry-run: would stop orphan %s' % ' '.join(n.replace(cid, cid[:12]) for n in names))
+            continue
+        for n in names:
+            if n.endswith('.timer'):
+                run([SYSTEMCTL, '--user', 'stop', n], 60)
+        p = run([SYSTEMCTL, '--user', 'reset-failed'] + names, 60)
+        # A stopped transient unit is unloaded at once, so "not loaded" is the normal answer here.
+        quiet = p is not None and (p.returncode == 0 or all(
+            'not loaded' in line for line in p.stderr.splitlines() if line.strip()))
+        log('stopped the orphan healthcheck units of %s (no such container)%s' % (
+            cid[:12], '' if quiet else '; reset-failed: ' + short(p)), action=True)
+    # Missing: running, a healthcheck, up for min_age, and no active timer.
+    containers = running_with_healthcheck()
+    path_env = None
+    missing = []
+    for c in containers:
+        timers = {n: s for n, s in by_id.get(c['id'], {}).items() if n.endswith('.timer')}
+        if any(s[1] == 'active' for s in timers.values()):
+            continue
+        if now - c['started'] < args.min_age:
+            continue
+        missing.append(c)
+    for c in missing:
+        cid = c['id']
+        if path_env is None:
+            path_env = podman_path(units)
+        argv = [SYSTEMD_RUN, '--property', 'LogLevelMax=notice', '--user', '--setenv=PATH=' + path_env,
+                '--unit', cid, '--on-unit-inactive=' + c['interval'], '--timer-property=AccuracySec=1s',
+                PODMAN, 'healthcheck', 'run', cid]
+        if args.dry_run:
+            log('dry-run: would create the healthcheck timer of %s (%s, every %s%s)' % (
+                c['name'], cid[:12], c['interval'], ', check first: on failure kill' if c['on_failure'] == 'kill' else ''))
+            continue
+        stale = sorted(by_id.get(cid, {}))
+        if any(by_id[cid][n][1] in ('active', 'activating', 'deactivating', 'reloading') for n in stale):
+            log('%s: a healthcheck unit of it is busy (%s); next run' % (c['name'], ' '.join(stale)))
+            continue
+        if stale:
+            run([SYSTEMCTL, '--user', 'reset-failed'] + stale, 60)
+        if c['on_failure'] == 'kill':
+            p = run([PODMAN, 'healthcheck', 'run', cid], 180)
+            log('%s: one healthcheck before its timer (on failure: kill): %s' % (
+                c['name'], 'healthy' if p is not None and p.returncode == 0 else short(p)), action=True)
+        p = run(argv, 60)
+        if p is None or p.returncode != 0:
+            log('%s: systemd-run failed: %s' % (c['name'], short(p)), action=True)
+            continue
+        p = run([SYSTEMCTL, '--user', '--job-mode=fail', 'restart', cid + '.service'], 180)
+        log('%s: healthcheck timer created (every %s)%s' % (
+            c['name'], c['interval'], '' if p is not None and p.returncode == 0 else '; first run: ' + short(p)), action=True)
+    return dict(units=len([n for n in units if n.endswith('.timer')]), containers=len(containers),
+                orphans=len(orphans), missing=len(missing))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    ap.add_argument('--dry-run', action='store_true', help='report, change nothing')
+    ap.add_argument('--socket', type=Path, default=RUNTIME / 'systemd/private', help='socket to probe (tests)')
+    ap.add_argument('--no-reexec', action='store_true', help='never daemon-reexec')
+    ap.add_argument('--min-age', type=int, default=120, help='seconds a container runs before its timer counts as missing')
+    args = ap.parse_args()
+    STATE.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE, 0o700)
+    lock = open(STATE / 'lock', 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('another run is in progress', flush=True)
+        return 0
+    rc = 0
+    status = dict(time=time.strftime('%Y-%m-%d %H:%M:%S %z'), dry_run=args.dry_run)
+    try:
+        ok = heal_socket(args.socket, args)
+        status['socket'] = 'ok' if ok else 'refused'
+        if ok:
+            status.update(reconcile(args))
+            log('socket ok; %(containers)d running containers with a healthcheck, %(units)d healthcheck timers; '
+                'orphans %(orphans)d, missing %(missing)d' % status)
+        else:
+            rc = 1
+            log('socket refused; timers not reconciled this run')
+    except RuntimeError as error:
+        status['error'] = str(error)
+        log('error: %s' % error)
+        rc = 1
+    finally:
+        if actions and not args.dry_run:
+            with open(STATE / 'actions.log', 'a') as f:
+                f.write('\n'.join(actions) + '\n')
+        if not args.dry_run:
+            (STATE / 'status.json').write_text(json.dumps(status, indent=1) + '\n')
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())

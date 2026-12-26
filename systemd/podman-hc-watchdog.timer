@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the podman healthcheck watchdog every 2 minutes
+Documentation=file://%h/.local/bin/podman-hc-watchdog
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=2min
+AccuracySec=10s
+Unit=podman-hc-watchdog.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,35 @@
+# .github/workflows/ci.yml: shellcheck, the Python tests (fake podman/systemctl, temporary HOME) and
+# systemd-analyze verify of the units (tests/verify-units.sh, always with a temporary XDG_RUNTIME_DIR).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04          # systemd 255, python 3.12: same as the WOOWTECH hosts
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck --version | sed -n 2p
+
+      - name: shellcheck
+        run: shellcheck scripts/*.sh tests/*.sh
+
+      - name: The watchdog parses with the system Python
+        run: /usr/bin/python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' bin/podman-hc-watchdog
+
+      - name: Watchdog and installer tests
+        run: /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: systemd-analyze verify (temporary XDG_RUNTIME_DIR)
+        run: tests/verify-units.sh

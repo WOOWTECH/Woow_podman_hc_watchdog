@@ -1,0 +1,11 @@
+[Unit]
+Description=Podman healthcheck watchdog: probe the private systemd socket, repair healthcheck timers
+Documentation=file://%h/.local/bin/podman-hc-watchdog
+
+[Service]
+Type=oneshot
+# Installed by scripts/install.sh of WOOWTECH/Woow_podman_hc_watchdog; scripts/uninstall.sh removes it.
+ExecStart=/usr/bin/python3 -I %h/.local/bin/podman-hc-watchdog
+SyslogIdentifier=podman-hc-watchdog
+Nice=5
+TimeoutStartSec=15min

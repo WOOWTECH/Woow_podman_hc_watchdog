@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the podman healthcheck watchdog as soon as the private systemd socket changes
+Documentation=file://%h/.local/bin/podman-hc-watchdog
+
+[Path]
+# The manager binds this socket once; a change means someone replaced it (or a daemon-reexec).
+PathChanged=%t/systemd/private
+Unit=podman-hc-watchdog.service
+
+[Install]
+WantedBy=default.target
