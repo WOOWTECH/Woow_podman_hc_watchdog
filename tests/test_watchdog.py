@@ -4,6 +4,8 @@ Each test builds a temporary HOME, XDG_RUNTIME_DIR and /proc, a scenario (contai
 runs the watchdog once and checks the commands it ran: orphan timers are stopped, timers of containers in
 an extra store or with a conmon are left alone, missing timers are created with podman's own systemd-run
 arguments, --dry-run changes nothing, and a refused socket is captured without a daemon-reexec loop.
+An empty host (no container, no healthcheck unit) succeeds; a failing podman, or an answer without any id,
+fails the run.
 """
 import json
 import os
@@ -161,6 +163,49 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertEqual(self.acting(calls), [])
         self.assertIn('listed no container', p.stdout)
+
+    # ---- an empty host, a failing podman -----------------------------------------------------------
+    def test_empty_host_is_healthy(self):
+        # No container and no healthcheck unit (a new device, a test runner): nothing to heal, exit 0, in a
+        # real run (the timer's) and in the --dry-run that install.sh ends with.
+        self.listen()
+        p, calls = self.run_watchdog(dict(ps_a=[], ps_running=[], units=[]))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.acting(calls), [])
+        self.assertIn('nothing to heal', p.stdout)
+        self.assertIn('orphans 0, missing 0', p.stdout)
+        status = json.loads((self.state / 'status.json').read_text())
+        self.assertEqual((status['socket'], status.get('empty_host'), status.get('error')), ('ok', True, None))
+        p, calls = self.run_watchdog(dict(ps_a=[], units=[]), '--dry-run')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.acting(calls), [])
+        self.assertIn('nothing to heal', p.stdout)
+
+    def test_failing_podman_is_an_error(self):
+        self.listen()
+        known, orphan, sc = self.orphan_scenario()
+        sc.update(ps_a_rc=125, ps_a_err='Error: cannot open the store')
+        p, calls = self.run_watchdog(sc)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(self.acting(calls), [])
+        self.assertIn('error: podman ps -a: rc=125 Error: cannot open the store', p.stdout)
+        self.assertIn('podman ps -a: rc=125', json.loads((self.state / 'status.json').read_text())['error'])
+        # Without any healthcheck unit as well: an empty host is one where podman answers.
+        p, calls = self.run_watchdog(dict(units=[], ps_a_rc=125), '--dry-run')
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertNotIn('nothing to heal', p.stdout)
+
+    def test_an_answer_without_ids_is_an_error(self):
+        self.listen()
+        known, orphan, sc = self.orphan_scenario()
+        sc['ps_a_raw'] = 'Error: the store is being migrated'
+        p, calls = self.run_watchdog(sc)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(self.acting(calls), [])
+        self.assertIn('podman ps -a: no container id in its answer: Error: the store is being migrated', p.stdout)
+        p, calls = self.run_watchdog(dict(ps_a=[cid(7)], ps_running_raw='garbage', units=[]))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn('podman ps: no container id in its answer: garbage', p.stdout)
 
     # ---- missing timers --------------------------------------------------------------------------
     def missing_scenario(self, started, on_failure='none'):

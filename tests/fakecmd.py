@@ -3,6 +3,8 @@
 Called as `fakecmd.py <name> <args...>` by small wrappers the tests write. It appends [name, args] to the
 JSON-lines file $FAKE_CALLS and answers from the JSON scenario in $FAKE_SCENARIO:
   ps_a        ids `podman ps -a` lists            ps_running  ids `podman ps -q` lists
+  ps_a_raw, ps_running_raw  print this text instead of the ids (an answer that is no id list)
+  ps_a_rc     exit status of `podman ps -a` (it then prints ps_a_err on stderr)
   inspect     {id: "<the 7 tab-separated INSPECT fields>"}
   units       `systemctl list-units` lines ("NAME LOAD ACTIVE SUB DESCRIPTION")
   show_env    {unit: "PATH=..."}                  manager_env `systemctl show-environment` text
@@ -21,9 +23,12 @@ with open(os.environ['FAKE_SCENARIO']) as f:
 
 if name == 'podman':
     if args[:2] == ['ps', '-a']:
-        print('\n'.join(sc.get('ps_a', [])))
+        if sc.get('ps_a_rc'):
+            print(sc.get('ps_a_err', 'Error: podman failed'), file=sys.stderr)
+            sys.exit(sc['ps_a_rc'])
+        print(sc['ps_a_raw'] if 'ps_a_raw' in sc else '\n'.join(sc.get('ps_a', [])))
     elif args[:2] == ['ps', '-q']:
-        print('\n'.join(sc.get('ps_running', [])))
+        print(sc['ps_running_raw'] if 'ps_running_raw' in sc else '\n'.join(sc.get('ps_running', [])))
     elif args[:1] == ['inspect']:
         ids = [a for a in args if len(a) == 64]
         print('\n'.join(sc.get('inspect', {})[i] for i in ids if i in sc.get('inspect', {})))

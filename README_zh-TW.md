@@ -35,6 +35,9 @@ socket，正在執行的服務不受影響。
    - *缺少*：正在跑、有健康檢查、已經跑了 2 分鐘，卻沒有運作中計時器的容器：用 podman 自己的
      `systemd-run` 參數建立計時器，並像 podman 一樣啟動。`HealthOnFailure=kill` 的容器會先跑一次
      `podman healthcheck run`。
+   - *空主機*：podman 列不出任何容器、也沒有任何健康檢查單元（例如新裝置）：沒有東西要修，這次執行算
+     成功。podman 一個容器都列不出來、卻有健康檢查單元時，一個都不動，這次執行算失敗：這種空清單也可能
+     是 podman 看錯了儲存區。podman 本身失敗、或回答裡沒有任何容器 id，這次執行也算失敗。
 
 它只讀 `podman inspect` 的這些欄位：id、狀態、啟動時間、健康檢查指令與週期、失敗時的動作、名稱；
 從不讀環境變數（env 型的 secret 就在那裡）。
@@ -96,7 +99,9 @@ python3 -I ~/.local/bin/podman-hc-watchdog --dry-run     # 只回報，不更動
 `tests/test_watchdog.py` 在暫存的 HOME、runtime 資料夾和 `/proc` 裡，用假的 `podman`、`systemctl`、
 `systemd-run`（`tests/fakecmd.py`）執行程式；`tests/test_install.py` 在暫存資料夾裡跑安裝與解除安裝；
 `tests/verify-units.sh` 用暫存的 `XDG_RUNTIME_DIR` 跑 `systemd-analyze --user verify`。CI 另外跑
-shellcheck。
+shellcheck。`tests/fresh-host-e2e.sh`（只在 CI 跑，`.github/workflows/fresh-host.yml`；它會在用完即丟的
+runner 上用 sudo）在沒有任何容器的全新 rootless podman runner 上真的安裝，等計時器第一次執行，再檢查
+缺少的計時器會被補回、孤兒計時器會被停掉。
 
 ## 授權
 
