@@ -1,0 +1,8 @@
+# ~/.config/podman-hc-watchdog/stores: extra podman graph roots, one per line (# comments, ~ allowed).
+#
+# The watchdog stops a healthcheck timer as an orphan only when its container is in no store it
+# knows and no conmon runs for it. The default store (~/.local/share/containers/storage) is always
+# known. List here the graph roots of containers that another `podman --root DIR` runs (for example
+# a separate lab or restore-test store), so their healthcheck timers are not taken for orphans.
+#
+# ~/lab/containers/storage
