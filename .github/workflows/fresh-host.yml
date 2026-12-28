@@ -1,0 +1,29 @@
+# .github/workflows/fresh-host.yml: the package for real on a fresh GitHub-hosted runner with rootless
+# podman under systemd --user and no container at all, as on a new device: scripts/install.sh with its
+# own smoke, the timer's first real run, then the normal path (a missing timer is recreated, an orphan
+# is stopped). tests/fresh-host-e2e.sh has the steps. It uses sudo on the throwaway runner only.
+# Runs on a push to the branch that introduced it, or by hand.
+name: fresh-host
+
+on:
+  push:
+    branches: [fix/empty-host-20261227]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fresh-host-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fresh-host:
+    name: install.sh and the timer on a host without containers
+    runs-on: ubuntu-24.04          # systemd 255, podman 4.9.3, python 3.12: as on the WOOWTECH hosts
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fresh host end to end
+        run: tests/fresh-host-e2e.sh

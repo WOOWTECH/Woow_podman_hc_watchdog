@@ -38,6 +38,10 @@ Every 2 minutes (`podman-hc-watchdog.timer`) and as soon as the socket file chan
    - *missing*: a running container with a healthcheck, up for 2 minutes, without an active
      timer: create it with podman's own `systemd-run` arguments and start it as podman does.
      `HealthOnFailure=kill` containers get one `podman healthcheck run` first.
+   - *empty host*: podman lists no container and there is no healthcheck unit (a new device):
+     nothing to heal, the run succeeds. Healthcheck units while podman lists no container at all
+     are left alone and the run fails: such an empty list may come from a podman that looks at the
+     wrong store. A podman that fails, or answers without any container id, fails the run too.
 
 It reads only these `podman inspect` fields: id, state, start time, healthcheck command and
 interval, on-failure action and name, never the environment (env-type secrets live there).
@@ -104,6 +108,10 @@ socket is replaced.
 (`tests/fakecmd.py`) in a temporary HOME, runtime directory and `/proc`; `tests/test_install.py`
 runs the installer and uninstaller in temporary directories; `tests/verify-units.sh` runs
 `systemd-analyze --user verify` with a temporary `XDG_RUNTIME_DIR`. CI also runs shellcheck.
+`tests/fresh-host-e2e.sh` (CI only, `.github/workflows/fresh-host.yml`; it uses sudo on the
+throwaway runner) installs the package for real on a fresh runner with rootless podman and no
+container, waits for the timer's first run, then checks that a missing timer is recreated and an
+orphan is stopped.
 
 ## License
 

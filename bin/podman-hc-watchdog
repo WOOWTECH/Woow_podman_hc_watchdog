@@ -24,6 +24,10 @@ Each run (podman-hc-watchdog.timer every 2 minutes, podman-hc-watchdog.path when
    - missing: a running container of the default store with a healthcheck, up for 2 minutes, without an
      active timer: create it with podman's own systemd-run arguments, then restart <id>.service as podman's
      startTimer does. HealthOnFailure=kill containers get one `podman healthcheck run` first (logged).
+   - empty host: podman lists no container and no healthcheck unit exists (a new device, a test runner):
+     nothing to heal, the run succeeds. Healthcheck units while podman lists no container at all are left
+     alone and the run fails: that empty list may come from a podman that looks at the wrong store.
+   A podman that fails, or answers without any container id, fails the run: nothing is decided on it.
 
 Usage: podman-hc-watchdog [--dry-run] [--socket PATH] [--no-reexec] [--min-age SECONDS]
 Log: journalctl --user -u podman-hc-watchdog.service; actions also go to ~/.local/state/podman-hc-watchdog/actions.log.
@@ -233,14 +237,24 @@ def hc_units():
     return units
 
 
-def known_ids():
-    """Every container id of every store we can find: a timer of one of them is no orphan."""
-    p = run([PODMAN, 'ps', '-a', '--no-trunc', '--format', '{{.ID}}'], 120)
+def container_ids(p, what):
+    """The container ids of a podman listing. A podman that fails, or prints text without any id, raises:
+    nothing may be decided on that answer. An empty answer is an empty list (no container)."""
     if p is None or p.returncode != 0:
-        raise RuntimeError('podman ps -a: ' + short(p))
-    ids = set(CID.findall(p.stdout))
+        raise RuntimeError(what + ': ' + short(p))
+    ids = CID.findall(p.stdout)
+    if not ids and p.stdout.strip():
+        raise RuntimeError('%s: no container id in its answer: %s' % (what, ' '.join(p.stdout.split())[:300]))
+    return ids
+
+
+def known_ids():
+    """Every container id of every store we can find: a timer of one of them is no orphan. Empty when podman
+    lists no container at all; reconcile() decides what that means."""
+    p = run([PODMAN, 'ps', '-a', '--no-trunc', '--format', '{{.ID}}'], 120)
+    ids = set(container_ids(p, 'podman ps -a'))
     if not ids:
-        raise RuntimeError('podman ps -a listed no container; not deciding what is an orphan')
+        return ids
     roots = set(stores())
     for cmdline in glob.glob(str(PROC / '[0-9]*/cmdline')):
         try:
@@ -267,9 +281,7 @@ def known_ids():
 
 def running_with_healthcheck():
     p = run([PODMAN, 'ps', '-q', '--no-trunc'], 120)
-    if p is None or p.returncode != 0:
-        raise RuntimeError('podman ps: ' + short(p))
-    ids = CID.findall(p.stdout)
+    ids = container_ids(p, 'podman ps')
     if not ids:
         return []
     p = run([PODMAN, 'inspect', '--type', 'container', '--format', INSPECT] + ids, 180)
@@ -307,6 +319,15 @@ def podman_path(units):
 def reconcile(args):
     units = hc_units()
     known = known_ids()
+    if not known:
+        # No container at all. Without a healthcheck unit either, this host has nothing to heal (a new device,
+        # a test runner). A healthcheck unit without any container listed is not taken as an orphan: the empty
+        # list may come from a podman that looks at the wrong store.
+        if units:
+            raise RuntimeError('podman ps -a listed no container but %d healthcheck unit(s) exist; '
+                               'not deciding what is an orphan' % len(units))
+        log('podman lists no container and no healthcheck unit exists: nothing to heal')
+        return dict(units=0, containers=0, orphans=0, missing=0, empty_host=True)
     now = time.time()
     by_id = collections.defaultdict(dict)
     for name, state in units.items():
